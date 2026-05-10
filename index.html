@@ -1,0 +1,775 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Ôn Tập Hóa Học 10 - Online</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
+    <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.6.0/dist/confetti.browser.min.js"></script>
+    
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, addDoc, onSnapshot, query, orderBy, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        let firebaseConfig;
+        let appId = 'default-app-id';
+
+        // Lấy config từ môi trường hoặc fallback
+        if (typeof __firebase_config !== 'undefined') {
+            firebaseConfig = JSON.parse(__firebase_config);
+            appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        } else {
+            console.warn("Chế độ Offline: Chưa có cấu hình Firebase.");
+            // Config rỗng để tránh lỗi crash ban đầu, sẽ fail ở bước init
+            firebaseConfig = { apiKey: "AIzaSyD-dummy", authDomain: "dummy.firebaseapp.com", projectId: "dummy", storageBucket: "dummy.appspot.com", messagingSenderId: "000000000000", appId: "1:000000000000:web:0000000000000000000000" }; 
+        }
+
+        let db, auth, user;
+        let isOnline = false;
+
+        const updateStatusIndicator = (online) => {
+            const el = document.getElementById('connection-status');
+            const txt = document.getElementById('connection-text');
+            if(el && txt) {
+                if(online) {
+                    el.classList.remove('bg-red-500');
+                    el.classList.add('bg-green-500');
+                    txt.innerText = "Hệ thống: Online";
+                } else {
+                    el.classList.remove('bg-green-500');
+                    el.classList.add('bg-red-500');
+                    txt.innerText = "Hệ thống: Offline (Lưu cục bộ)";
+                }
+            }
+        }
+
+        const initApp = async () => {
+            try {
+                const app = initializeApp(firebaseConfig);
+                auth = getAuth(app);
+                db = getFirestore(app);
+
+                // Thử login bằng Custom Token trước
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    try {
+                        await signInWithCustomToken(auth, __initial_auth_token);
+                    } catch (e) {
+                        console.warn("Token hết hạn, thử ẩn danh...");
+                        await signInAnonymously(auth);
+                    }
+                } else {
+                    // Nếu không có token, login ẩn danh
+                    await signInAnonymously(auth);
+                }
+
+                onAuthStateChanged(auth, (u) => { 
+                    if (u) {
+                        user = u; 
+                        isOnline = true;
+                        console.log("Đã kết nối Firebase.");
+                        updateStatusIndicator(true);
+                    }
+                });
+            } catch (e) {
+                console.error("Lỗi kết nối Firebase:", e);
+                isOnline = false;
+                updateStatusIndicator(false);
+            }
+        };
+
+        initApp();
+
+        // --- HÀM LƯU ĐIỂM (Collection riêng cho 10B1) ---
+        window.saveScore = async (studentStt, studentName, studentClass, score, correctCount) => {
+            const data = {
+                stt: studentStt,
+                name: studentName,
+                class: studentClass,
+                score: score,
+                correct: correctCount,
+                timestamp: new Date().toISOString()
+            };
+
+            // 1. Luôn lưu vào LocalStorage (Dự phòng - Key riêng cho 10B1)
+            try {
+                const localHistory = JSON.parse(localStorage.getItem('chem_scores_10b1') || '[]');
+                localHistory.push(data);
+                localStorage.setItem('chem_scores_10b1', JSON.stringify(localHistory));
+            } catch(e) { console.error("Lỗi lưu local", e); }
+
+            // 2. Thử lưu lên Online (Collection riêng cho 10B1)
+            if (isOnline && user && db) {
+                try {
+                    const scoreRef = collection(db, 'artifacts', appId, 'public', 'data', 'scores_10b1_v1'); 
+                    await addDoc(scoreRef, {
+                        ...data,
+                        timestamp: serverTimestamp(),
+                        uid: user.uid
+                    });
+                    return { success: true, mode: 'online' };
+                } catch (e) {
+                    console.error("Lỗi lưu online:", e);
+                    return { success: true, mode: 'offline' };
+                }
+            } else {
+                return { success: true, mode: 'offline' };
+            }
+        };
+
+        // --- HÀM LẤY ĐIỂM ---
+        window.listenToScores = (callback) => {
+            // Nếu Online, lấy từ Firebase (Collection 10B1)
+            if (isOnline && db) {
+                const scoreRef = collection(db, 'artifacts', appId, 'public', 'data', 'scores_10b1_v1');
+                const q = query(scoreRef);
+                return onSnapshot(q, (snapshot) => {
+                    const scores = [];
+                    snapshot.forEach((doc) => scores.push({ id: doc.id, source: 'online', ...doc.data() }));
+                    processScores(scores, callback);
+                });
+            } else {
+                // Nếu Offline, lấy từ LocalStorage
+                const localData = JSON.parse(localStorage.getItem('chem_scores_10b1') || '[]');
+                processScores(localData, callback);
+            }
+        };
+
+        function processScores(scores, callback) {
+            // Sắp xếp: Theo Lớp -> STT
+            scores.sort((a, b) => {
+                if (a.class === b.class) return (parseInt(a.stt)||999) - (parseInt(b.stt)||999);
+                return a.class.localeCompare(b.class);
+            });
+            callback(scores);
+        }
+    </script>
+
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;600;700;900&display=swap');
+
+        body {
+            font-family: 'Be Vietnam Pro', sans-serif;
+            background: #000000;
+            color: white;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            overflow: hidden;
+            padding: 20px;
+        }
+
+        .glass-panel {
+            background: rgba(255, 255, 255, 0.05);
+            backdrop-filter: blur(16px);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            box-shadow: 0 20px 50px rgba(0,0,0,0.5);
+        }
+
+        .option-btn {
+            transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+        }
+        .option-btn:hover:not(:disabled) {
+            transform: translateY(-2px);
+            background: rgba(255,255,255,0.1);
+            border-color: #6366f1;
+        }
+        .option-btn.correct {
+            background: #22c55e !important;
+            border-color: #15803d !important;
+            color: white;
+            box-shadow: 0 0 15px #22c55e;
+            z-index: 10;
+        }
+        .option-btn.wrong {
+            background: #ef4444 !important;
+            border-color: #b91c1c !important;
+            color: white;
+            opacity: 0.6;
+        }
+
+        .game-container {
+            width: 100%;
+            max-width: 177.78vh;
+            aspect-ratio: 16/9;
+            max-height: 100vh;
+            position: relative;
+            display: flex;
+            flex-direction: column;
+        }
+
+        input {
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            color: white;
+            transition: all 0.3s;
+        }
+        input:focus {
+            outline: none;
+            border-color: #6366f1;
+            background: rgba(255, 255, 255, 0.15);
+        }
+
+        .custom-scroll::-webkit-scrollbar { width: 6px; }
+        .custom-scroll::-webkit-scrollbar-track { background: rgba(255,255,255,0.05); }
+        .custom-scroll::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.2); border-radius: 3px; }
+        
+        sup { font-size: 0.7em; vertical-align: super; }
+        sub { font-size: 0.7em; vertical-align: sub; }
+
+        @media (max-width: 768px) {
+            body { padding: 0; }
+            .game-container { aspect-ratio: auto; height: 100vh; border-radius: 0; }
+        }
+    </style>
+</head>
+<body>
+
+    <div class="game-container glass-panel rounded-3xl overflow-hidden p-4 md:p-8 shadow-2xl">
+        
+        <!-- TRẠNG THÁI KẾT NỐI -->
+        <div class="absolute top-4 left-4 flex items-center gap-2 z-50">
+            <div id="connection-status" class="w-3 h-3 rounded-full bg-red-500 shadow-lg animate-pulse"></div>
+            <span id="connection-text" class="text-[10px] text-slate-400 font-mono">Đang kết nối...</span>
+        </div>
+
+        <!-- LOGIN SCREEN -->
+        <div id="login-screen" class="absolute inset-0 z-50 flex flex-col items-center justify-center bg-slate-900/95 text-center p-4">
+            
+            <button onclick="openPasswordModal()" class="absolute top-4 right-4 bg-slate-700/50 hover:bg-slate-600 text-slate-300 px-4 py-2 rounded-lg font-bold text-sm flex items-center transition">
+                <i class="fas fa-user-shield mr-2"></i> Giáo viên
+            </button>
+
+            <div class="mb-4 animate-bounce">
+                <i class="fas fa-flask text-6xl md:text-8xl text-indigo-400"></i>
+            </div>
+            <h1 class="text-3xl md:text-5xl font-black mb-2 text-transparent bg-clip-text bg-gradient-to-r from-indigo-400 to-cyan-400">
+                TỔNG ÔN TRẮC NGHIỆM
+            </h1>
+            <p class="text-slate-400 mb-6">Học Kì II - <span id="total-q-home">...</span> Câu hỏi</p>
+            
+            <div class="bg-slate-800/50 p-6 rounded-2xl border border-slate-700 w-full max-w-md shadow-xl backdrop-blur-md">
+                <div class="space-y-4 text-left">
+                    <div class="grid grid-cols-4 gap-3">
+                        <div class="col-span-1">
+                            <label class="text-xs text-slate-400 font-bold ml-1 uppercase">STT</label>
+                            <input type="number" id="input-stt" class="w-full px-3 py-3 rounded-xl mt-1 text-lg font-semibold text-center" placeholder="#">
+                        </div>
+                        <div class="col-span-3">
+                            <label class="text-xs text-slate-400 font-bold ml-1 uppercase">Lớp</label>
+                            <input type="text" id="input-class" class="w-full px-4 py-3 rounded-xl mt-1 text-lg font-semibold" value="10">
+                        </div>
+                    </div>
+                    <div>
+                        <label class="text-xs text-slate-400 font-bold ml-1 uppercase">Họ và Tên</label>
+                        <input type="text" id="input-name" class="w-full px-4 py-3 rounded-xl mt-1 text-lg font-semibold" placeholder="Nhập họ tên...">
+                    </div>
+                    <button onclick="checkLogin()" class="w-full py-3 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-bold text-xl transition shadow-[0_0_15px_rgba(79,70,229,0.4)] mt-4 flex items-center justify-center animate-pulse">
+                        BẮT ĐẦU <i class="fas fa-play ml-2"></i>
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- PASSWORD MODAL -->
+        <div id="password-modal" class="hidden absolute inset-0 z-[60] flex items-center justify-center bg-black/90 backdrop-blur-md p-4">
+            <div class="bg-slate-800 p-6 rounded-2xl border border-slate-600 w-full max-w-sm shadow-2xl animate-fade-in">
+                <h3 class="text-xl font-bold text-white mb-2 text-center">Đăng Nhập Quản Lý</h3>
+                <p class="text-slate-400 text-sm text-center mb-6">Mật khẩu mặc định: 123456</p>
+                <input type="password" id="teacher-pwd" class="w-full px-4 py-3 rounded-xl mb-4 text-lg font-semibold text-center tracking-widest" placeholder="******">
+                <div id="pwd-error" class="text-red-400 text-sm mb-4 hidden text-center font-bold">Mật khẩu không đúng!</div>
+                <div class="flex space-x-3">
+                    <button onclick="closePasswordModal()" class="flex-1 py-3 bg-slate-700 hover:bg-slate-600 text-white rounded-xl font-bold">Hủy</button>
+                    <button onclick="verifyTeacherPassword()" class="flex-1 py-3 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-bold">Xác nhận</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- TEACHER SCREEN -->
+        <div id="teacher-screen" class="hidden absolute inset-0 z-50 flex flex-col bg-slate-900 text-white p-4 md:p-6">
+            <div class="flex flex-col md:flex-row justify-between items-start md:items-center mb-4 border-b border-slate-700 pb-4 gap-4">
+                <h2 class="text-xl md:text-3xl font-bold text-yellow-400"><i class="fas fa-database mr-2"></i>Bảng Điểm 10</h2>
+                <div class="flex gap-2 w-full md:w-auto">
+                    <button onclick="exportToCSV()" class="flex-1 px-4 py-3 bg-green-600 rounded-lg hover:bg-green-500 font-bold text-sm flex items-center justify-center">
+                        <i class="fas fa-download mr-2"></i> Xuất Excel
+                    </button>
+                    <button onclick="logoutTeacher()" class="px-4 py-3 bg-slate-700 rounded-lg hover:bg-slate-600 font-bold text-sm">
+                        Thoát
+                    </button>
+                </div>
+            </div>
+            <div class="flex-grow overflow-hidden bg-slate-800 rounded-xl border border-slate-700 flex flex-col">
+                <div class="grid grid-cols-12 gap-2 bg-slate-700 p-3 font-bold text-slate-300 text-[10px] md:text-sm uppercase tracking-wider sticky top-0 z-10">
+                    <div class="col-span-2 md:col-span-1 text-center text-yellow-300">STT</div>
+                    <div class="col-span-5 md:col-span-4">Họ Tên</div>
+                    <div class="col-span-2 text-center">Lớp</div>
+                    <div class="col-span-3 md:col-span-2 text-center">Điểm</div>
+                    <div class="hidden md:block col-span-3 text-right">Thời gian</div>
+                </div>
+                <div id="score-list" class="flex-grow overflow-y-auto custom-scroll p-2 space-y-1">
+                    <div class="text-center text-slate-500 py-10 flex flex-col items-center"><i class="fas fa-spinner fa-spin text-2xl mb-2"></i> Đang tải...</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- GAME SCREEN -->
+        <div id="game-screen" class="hidden flex-col h-full relative">
+            <div class="flex justify-between items-center mb-2 md:mb-4 shrink-0 h-[10%] md:h-[15%]">
+                <div class="flex items-center gap-3 w-2/3">
+                    <div class="w-12 h-12 md:w-16 md:h-16 rounded-xl bg-indigo-600 flex items-center justify-center font-black text-xl md:text-3xl shadow-lg border border-indigo-400 shrink-0">
+                        <span id="current-q">1</span><span class="text-xs md:text-lg opacity-60">/<span id="total-q">...</span></span>
+                    </div>
+                    <div class="w-full">
+                        <div class="flex justify-between text-[10px] md:text-xs text-indigo-300 uppercase font-bold mb-1">
+                            <span id="player-info" class="text-white truncate max-w-[150px]">Player</span>
+                        </div>
+                        <div class="w-full h-2 md:h-3 bg-slate-700 rounded-full overflow-hidden">
+                            <div id="progress-bar" class="h-full bg-cyan-400 w-0 transition-all duration-300"></div>
+                        </div>
+                    </div>
+                </div>
+                <div class="bg-slate-800/80 px-4 py-2 rounded-lg border border-slate-700 text-right">
+                    <div class="text-[10px] md:text-sm text-slate-400 uppercase font-bold">Điểm</div>
+                    <div class="text-2xl md:text-4xl font-black text-yellow-400 leading-none" id="score">0</div>
+                </div>
+            </div>
+            <div class="flex-grow flex flex-col overflow-hidden h-[90%] md:h-[85%] gap-3 md:gap-4">
+                <div class="bg-white/10 p-4 md:p-8 rounded-3xl shadow-inner border border-white/5 shrink-0 h-[40%] flex items-center justify-center overflow-y-auto custom-scroll">
+                    <h2 id="question-text" class="w-full"></h2>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 grid-rows-4 md:grid-rows-2 gap-3 md:gap-4 flex-grow overflow-hidden pb-1" id="options-container"></div>
+            </div>
+        </div>
+
+        <!-- END SCREEN -->
+        <div id="end-screen" class="hidden absolute inset-0 z-50 flex flex-col items-center justify-center bg-slate-900/95 text-center p-6">
+            <i class="fas fa-trophy text-6xl md:text-8xl text-yellow-400 mb-6 drop-shadow-lg animate-pulse"></i>
+            <h2 class="text-4xl md:text-5xl font-black text-white mb-6">HOÀN THÀNH</h2>
+            <div class="bg-slate-800 p-6 rounded-2xl border border-slate-700 w-full max-w-sm mb-8">
+                <div class="flex justify-between items-center border-b border-slate-700 pb-2 mb-2">
+                    <span class="text-slate-400">Học sinh</span>
+                    <span id="final-name" class="text-white font-bold text-lg"></span>
+                </div>
+                <div class="flex justify-between items-center border-b border-slate-700 pb-2 mb-2">
+                    <span class="text-slate-400">Lớp (STT)</span>
+                    <span><span id="final-class" class="font-bold text-cyan-400"></span> <span class="text-slate-500 text-sm">(<span id="final-stt"></span>)</span></span>
+                </div>
+                <div class="flex justify-between items-center pt-2">
+                    <span class="text-slate-400">Tổng điểm</span>
+                    <span class="text-4xl font-black text-yellow-400" id="final-score">0</span>
+                </div>
+            </div>
+            <div class="text-base font-bold mb-8 h-8 flex items-center justify-center" id="save-status">
+                <i class="fas fa-spinner fa-spin mr-2"></i>Đang lưu kết quả...
+            </div>
+            <button onclick="location.reload()" class="w-full max-w-sm py-3 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-bold text-lg shadow-lg">
+                <i class="fas fa-home mr-2"></i> Về Màn Hình Chính
+            </button>
+        </div>
+
+    </div>
+
+    <script>
+        // --- STUDENT INFO ---
+        let currentPlayer = { name: "", class: "", stt: "" };
+        let teacherScores = [];
+
+        // --- UTILS ---
+        const formatChem = (text) => {
+            if (!text) return "";
+            return text
+                .replace(/®|->/g, "→")
+                .replace(/¬|<-/g, "←")
+                .replace(/(\d+)([+-])/g, "<sup>$1$2</sup>") 
+                .replace(/([A-Za-z])\+/g, "$1<sup>+</sup>") 
+                .replace(/([A-Za-z])\-/g, "$1<sup>-</sup>") 
+                .replace(/([A-Za-z])(\d+)/g, "$1<sub>$2</sub>"); 
+        };
+
+        // --- NEW DATA (Trích xuất từ tệp BAI TEST SO 3.docx) ---
+        const originalQuestions = [
+            { q: "Để đánh giá mức độ xảy ra nhanh hay chậm của các phản ứng hoá học người ta dùng đại lượng nào dưới đây?", options: ["Cân bằng hóa học.", "Tốc độ phản ứng.", "Áp suất.", "Thể tích khí."], correct: 1 },
+            { q: "Khi phản ứng hóa học xảy ra thì:", options: ["Lượng chất đầu giảm dần theo thời gian, trong khi lượng chất sản phẩm tăng dần theo thời gian.", "Lượng chất đầu và lượng chất sản phẩm không đổi.", "Lượng chất đầu tăng dần theo thời gian, trong khi lượng chất sản phẩm giảm dần theo thời gian.", "Lượng chất đầu tăng dần theo thời gian, trong khi lượng chất sản phẩm tăng dần theo thời gian."], correct: 0 },
+            { q: "Phương án nào dưới đây mô tả đầy đủ nhất các yếu tố ảnh hưởng đến tốc độ phản ứng?", options: ["Nồng độ, nhiệt độ, chất xúc tác, áp suất.", "Nồng độ, nhiệt độ, chất xúc tác.", "Nồng độ, nhiệt độ, chất xúc tác, áp suất, diện tích bề mặt chất rắn.", "Nồng độ, nhiệt độ, chất xúc tác, áp suất, khối lượng chất rắn."], correct: 2 },
+            { q: "Yếu tố không ảnh hưởng đến tốc độ phản ứng là?", options: ["Nhiệt độ", "Nồng độ chất phản ứng", "Nồng độ chất sản phẩm", "Chất xúc tác"], correct: 2 },
+            { q: "Điền và hoàn thiện khái niệm về chất xúc tác sau: \"Chất xúc tác là chất làm ...(1)... tốc độ phản ứng nhưng ...(2)... trong quá trình phản ứng\"", options: ["(1) thay đổi, (2) không bị tiêu hao.", "(1) tăng, (2) không bị tiêu hao.", "(1) giảm, (2) bị tiêu hao không nhiều.", "(1) thay đổi, (2) bị tiêu hao không nhiều."], correct: 1 },
+            { q: "Nhận định nào dưới đây là đúng?", options: ["Khi nhiệt độ tăng thì tốc độ phản ứng tăng.", "Khi nhiệt độ tăng thì tốc độ phản ứng giảm.", "Khi nhiệt độ giảm thì tốc độ phản ứng tăng.", "Sự thay đổi nhiệt độ không ảnh hưởng đến tốc độ phản ứng."], correct: 0 },
+            { q: "Khi tăng nồng độ chất tham gia, thì", options: ["tốc độ phản ứng tăng.", "tốc độ phản ứng giảm.", "Không ảnh hưởng đến tốc độ phản ứng.", "có thể tăng hoặc giảm tốc độ phản ứng."], correct: 0 },
+            { q: "Chất xúc tác là chất", options: ["làm tăng tốc độ phản ứng và không bị biến đổi về lượng và chất sau phản ứng.", "làm tăng tốc độ phản ứng và bị mất đi sau phản ứng.", "làm giảm tốc độ phản ứng và không bị mất đi sau phản ứng.", "làm giảm tốc độ phản ứng và bị mất đi sau phản ứng."], correct: 0 },
+            { q: "Phản ứng nào áp suất không ảnh hưởng đến tốc độ phản ứng?", options: ["SiO2(s) + CaO(s) -> CaSiO3(s)", "2NO2(g) -> N2O4(g)", "CO2(g) + Ca(OH)2(aq) -> CaCO3(s) + H2O(l)", "N2(g) + 3H2(g) -> 2NH3(g)"], correct: 0 },
+            { q: "Chất xúc tác trong phản ứng hóa học có tác dụng làm tăng tốc độ phản ứng. Sau phản ứng, khối lượng của chất xúc tác sẽ", options: ["giảm xuống.", "có thể tăng hoặc giảm.", "tăng lên.", "không thay đổi."], correct: 3 },
+            { q: "Cho phản ứng hóa học sau: N2(g) + 3H2(g) -> 2NH3(g). Phát biểu nào sau đây đúng? Khi nhiệt độ phản ứng tăng lên thì", options: ["tốc độ chuyển động của các phân tử giảm đi.", "tốc độ va chạm giữa các phân tử tăng lên.", "nồng độ của phân tử chất đầu (N2, H2) tăng lên.", "số va chạm hiệu quả giảm xuống."], correct: 1 },
+            { q: "Cho phản ứng hóa học sau: Zn(s) + H2SO4(aq) -> ZnSO4(aq) + H2(g). Yếu tố nào sau đây không ảnh hưởng đến tốc độ phản ứng?", options: ["Diện tích bề mặt Zinc.", "Nồng độ dung dịch sulfuric acid.", "Thể tích dung dịch sulfuric acid.", "Nhiệt độ của dung dịch sulfuric acid."], correct: 2 },
+            { q: "Câu nào sau đây đúng?", options: ["Chất xúc tác là chất không làm thay đổi tốc độ phản ứng và không bị tiêu hao trong quá trình phản ứng.", "Chất xúc tác là chất làm tăng tốc độ phản ứng nhưng bị tiêu hao một phần trong quá trình phản ứng.", "Chất xúc tác là chất làm tăng tốc độ và bị tiêu hao hết trong quá trình phản ứng.", "Chất xúc tác là chất làm tăng tốc độ phản ứng, nhưng không bị tiêu hao trong quá trình phản ứng."], correct: 3 },
+            { q: "Khi cho acid HCl tác dụng với MnO2 (rắn) để điều chế khí chlorine (Cl2), khí chlorine sẽ thoát ra nhanh hơn khi", options: ["dùng acid HCl đặc, nhiệt độ thường.", "dùng acid HCl đặc, đun nóng nhẹ.", "dùng acid HCl loãng, đun nóng nhẹ.", "dùng acid HCl loãng, nhiệt độ thường."], correct: 1 },
+            { q: "Khi áp suất tăng, tốc độ phản ứng tăng là đúng với phản ứng có chất nào tham gia?", options: ["Chất lỏng.", "Chất rắn.", "Chất khí.", "Cả 3 đều đúng."], correct: 2 },
+            { q: "So sánh tốc độ của 2 phản ứng sau: (1) Zn (hạt) + dung dịch CuSO4 1M ở 25°C; (2) Zn (hạt) + dung dịch CuSO4 1M ở 60°C. Kết quả thu được là", options: ["(1) nhanh hơn (2).", "(2) nhanh hơn (1).", "như nhau.", "không xác định."], correct: 1 },
+            { q: "Cho một cục đá vôi nặng 1 gam vào dung dịch HCl 2M, ở nhiệt độ 25°C. Biến đổi nào sau đây KHÔNG làm bọt khí thoát ra mạnh hơn?", options: ["Tăng thể tích dung dịch HCl 2M lên gấp đôi.", "Thay cục đá vôi bằng 1 gam bột đá vôi.", "Thay dung dịch HCl 2M bằng dung dịch HCl 4M.", "Tăng nhiệt độ lên 50°C."], correct: 0 },
+            { q: "Hằng số tốc độ phản ứng (k) phụ thuộc yếu tố nào sau đây:", options: ["Nhiệt độ.", "Bề mặt tiếp xúc giữa các chất phản ứng.", "Áp suất của hệ phản ứng.", "Chất xúc tác."], correct: 0 },
+            { q: "Xúc tác làm tăng tốc độ phản ứng và sau phản ứng khối lượng của xúc tác sẽ", options: ["luôn tăng.", "luôn không đổi.", "luôn giảm.", "tăng rồi giảm."], correct: 1 },
+            { q: "Cho một mảnh Cu vào dung dịch acid HNO3 đặc, nếu đun nóng nhẹ thì phản ứng sẽ", options: ["chậm hơn.", "nhanh hơn.", "dừng lại.", "không xảy ra."], correct: 1 },
+            { q: "Trong hàn xì, đốt acetylene bằng oxygen nguyên chất sẽ cháy nhanh và cho nhiệt độ cao hơn khi đốt bằng oxygen không khí, yếu tố đã được áp dụng để tăng tốc độ phản ứng trên là", options: ["áp suất.", "xúc tác.", "diện tích bề mặt.", "nồng độ chất phản ứng."], correct: 3 },
+            { q: "Khi cho dung dịch giấm ăn tác dụng với đá vôi ở dạng nào thì phản ứng xảy ra nhanh hơn?", options: ["khối to.", "bột.", "viên tròn.", "hạt to."], correct: 1 },
+            { q: "Tốc độ của phản ứng nào không bị ảnh hưởng khi tăng áp suất?", options: ["CO2(g) + Ca(OH)2(aq) -> CaCO3(s) + H2O(l).", "2H2(g) + O2(g) -> 2H2O(l).", "HCl(aq) + NaOH(aq) -> NaCl(aq) + H2O(l).", "3H2(g) + N2(g) -> 2NH3(g)."], correct: 2 },
+            { q: "Cách nào sau đây làm củ khoai tây chín nhanh nhất?", options: ["Luộc trong nước sôi.", "Hấp cách thủy trong nồi cơm.", "Nướng ở 180°C.", "Cho vào tủ lạnh."], correct: 2 },
+            { q: "Điền và hoàn thiện câu sau: \"Khi tăng nhiệt độ, các hạt (phân tử, nguyên tử hoặc ion) sẽ chuyển động ...(1)..., khi đó số va chạm hiệu quả giữa các hạt sẽ ...(2)..., dẫn đến tốc độ phản ứng ...(3)... \"", options: ["(1) nhanh hơn, (2) tăng, (3) tăng.", "(1) chậm hơn, (2) tăng, (3) tăng.", "(1) nhanh hơn, (2) giảm, (3) giảm.", "(1) nhanh hơn, (2) giảm, (3) tăng."], correct: 0 },
+            { q: "Yếu tố nào liên quan đến sự ảnh hưởng của xúc tác với tốc độ phản ứng?", options: ["Năng lượng ion hóa.", "Năng lượng liên kết.", "Năng lượng hoạt hóa.", "Năng lượng phá vỡ liên kết."], correct: 2 },
+            { q: "Năng lượng hoạt hóa là gì?", options: ["Là năng lượng tối thiểu cần cung cấp cho các hạt để va chạm giữa chúng gây ra phản ứng hóa học.", "Là năng lượng hút electron của nguyên tử đó khi tạo thành liên kết hóa học.", "Là năng lượng cần thiết để tách ra khỏi trạng thái cơ bản.", "Là năng lượng tối thiểu cần để phá vỡ các liên kết ở các phân tử."], correct: 0 },
+            { q: "Dựa vào bảng số liệu, theo thời gian, tốc độ phản ứng thường", options: ["giảm dần.", "tăng dần.", "không thay đổi.", "ban đầu tăng sau đó giảm dần."], correct: 0 },
+            { q: "Cấu hình electron lớp ngoài cùng của các nguyên tử các nguyên tố halogen là", options: ["ns2np4.", "ns2np5.", "ns2np3.", "ns2np6."], correct: 1 },
+            { q: "Trong các nguyên tố nhóm VIIA sau đây, nguyên tố nào không có đồng vị bền trong tự nhiên?", options: ["Chlorine.", "Bromine.", "Iodine.", "Astatine."], correct: 3 },
+            { q: "Trong các tính chất sau, những tính chất nào chung cho các đơn chất halogen?", options: ["Vừa có tính oxi hóa, vừa có tính khử.", "Phân tử gồm hai nguyên tử.", "Ở nhiệt độ thường, đều ở trạng thái khí.", "Tác dụng mạnh với nước."], correct: 1 },
+            { q: "Nhiệt độ nóng chảy từ F2, Cl2, Br2, I2 biến đổi như thế nào?", options: ["Tăng dần.", "Không theo quy luật.", "Giảm dần.", "Không tăng, không giảm."], correct: 0 },
+            { q: "Trong các halogen, halogen nào ở trạng thái lỏng trong điều kiện thường?", options: ["Chlorine.", "Bromine.", "Iodine.", "Fluorine."], correct: 1 },
+            { q: "Trong nhóm halogen, chất ở trạng thái khí có màu vàng lục là", options: ["Cl2.", "I2.", "Br2.", "F2."], correct: 0 },
+            { q: "Số oxi hóa của chlorine trong các chất sau: KClO3; HCl; NaClO; HClO2 lần lượt là", options: ["+5, +1, -1, +3.", "+5, -1, +1, +3.", "-5, +1, -1, +3.", "+5, +1, -1, -3."], correct: 1 },
+            { q: "Tính chất hoá học đặc trưng của các đơn chất halogen là", options: ["tính khử.", "tính base.", "tính acid.", "tính oxi hoá."], correct: 3 },
+            { q: "Halogen nào là nguyên tố phi kim mạnh nhất trong bảng tuần hoàn?", options: ["Chlorine.", "Bromine.", "Iodine.", "Fluorine."], correct: 3 },
+            { q: "Chlorine không phản ứng với chất nào sau đây?", options: ["H2.", "NaBr.", "NaCl.", "NaOH."], correct: 2 },
+            { q: "Chất nào sau đây chỉ có tính oxi hoá, không có tính khử?", options: ["F2.", "Cl2.", "Br2.", "I2."], correct: 0 },
+            { q: "Dung dịch Br2 có thể phản ứng được với dung dịch nào sau đây?", options: ["NaF.", "NaCl.", "NaBr.", "NaI."], correct: 3 },
+            { q: "Trong phòng thí nghiệm người ta thường điều chế chlorine bằng cách nào?", options: ["Điện phân nóng chảy NaCl.", "Điện phân dung dịch NaCl có màng ngăn.", "Phân huỷ khí HCl.", "Cho HCl đặc tác dụng với MnO2, KMnO4..."], correct: 3 },
+            { q: "Liên kết trong phân tử hydrogen halide (HX) là?", options: ["Liên kết ion.", "Liên kết cho - nhận.", "Liên kết cộng hóa trị phân cực.", "Liên kết cộng hóa trị không cực."], correct: 2 },
+            { q: "Phát biểu nào sau đây sai?", options: ["Ở điều kiện thường, hydrogen halide tồn tại ở thể khí, tan tốt trong nước tạo dung dịch acid.", "Từ HCl đến HI, nhiệt độ sôi giảm.", "HF lỏng có nhiệt độ sôi cao bất thường do có liên kết hydrogen.", "Trong dãy hydrohalic acid, hydroiodic acid là acid mạnh nhất."], correct: 1 },
+            { q: "Nước muối sinh lý có tác dụng diệt khuẩn, sát trùng trong y học là dung dịch của muối nào sau đây?", options: ["NaNO3.", "Na2CO3.", "NaCl.", "Na2SO4."], correct: 2 },
+            { q: "Acid có tính khử mạnh nhất là", options: ["HF.", "HCl.", "HBr.", "HI."], correct: 3 },
+            { q: "Phản ứng giữa các chất nào sau đây chứng tỏ HCl có tính khử?", options: ["Mg + HCl.", "MnO2 + HCl.", "Fe3O4 + HCl.", "CaCO3 + HCl."], correct: 1 },
+            { q: "Phát biểu nào sau đây là sai?", options: ["Độ âm điện của bromine lớn hơn của iodine.", "Tính acid của HF mạnh hơn của HCl.", "Tính khử của HBr mạnh hơn của HCl.", "Bán kính nguyên tử của chlorine lớn hơn của fluorine."], correct: 1 },
+            { q: "Muối nào sau đây không tan trong nước?", options: ["Sodium fluoride.", "Potassium chloride.", "Silver fluoride.", "Silver iodide."], correct: 3 },
+            { q: "Sục Cl2 vào nước, thu được nước clo màu vàng nhạt. Thành phần của nước chlorine gồm", options: ["HCl, HClO.", "Cl2, H2O.", "Cl2, HCl, HClO, H2O.", "HCl, HClO, H2O."], correct: 2 },
+            { q: "Hòa tan một lượng copper (II) oxide (CuO) vào dung dịch hydrochloric acid (HCl). Hiện tượng quan sát được là", options: ["copper (II) oxide chuyển thành màu đỏ.", "copper (II) oxide tan dần, có khí thoát ra.", "copper (II) oxide tan dần tạo dung dịch có màu xanh.", "không có hiện tượng gì."], correct: 2 },
+            { q: "Dãy nào được sắp xếp theo chiều giảm dần tính acid?", options: ["HI > HBr > HCl > HF.", "HF > HCl > HBr > HI.", "HCl > HBr > HF > HI.", "HCl > HBr > HI > HF."], correct: 0 },
+            { q: "Ứng dụng nào sau đây không phải của muối ăn?", options: ["Sản xuất nước muối sinh lí.", "Cân bằng điện giải, trao đổi chất.", "Làm chất phụ gia chống nhòe cho giấy.", "Bảo quản và chế biến thực phẩm."], correct: 2 },
+            { q: "Hiện tượng quan sát được khi cho nước chlorine màu vàng rất nhạt vào dung dịch sodium bromide không màu là", options: ["tạo ra dung dịch màu tím đen.", "tạo ra dung dịch màu vàng tươi.", "thấy có khí thoát ra.", "tạo ra dung dịch màu vàng nâu."], correct: 3 },
+            { q: "HCl không tác dụng với cặp chất nào sau đây?", options: ["NaOH, AgNO3", "MnO2, KMnO4", "Na2SO4, Cu", "Mg, Al"], correct: 2 },
+            { q: "Halogen nào sau đây được dùng để khử trùng nước sinh hoạt?", options: ["F2.", "Cl2.", "Br2.", "I2."], correct: 1 },
+            { q: "Halogen phản ứng mãnh liệt với hydrogen ngay cả trong bóng tối là", options: ["F2.", "Cl2.", "Br2.", "I2."], correct: 0 },
+            { q: "Trong dãy hydrogen halide, từ HF đến HI, độ bền liên kết biến đổi như thế nào?", options: ["Tăng dần.", "Giảm dần.", "Không đổi.", "Tuần hoàn."], correct: 1 },
+            { q: "KBr thể hiện tính khử khi đun nóng với dung dịch nào sau đây?", options: ["AgNO3.", "H2SO4 đặc.", "HCl.", "H2SO4 loãng."], correct: 1 }
+        ];
+
+        // --- GAME LOGIC ---
+        let gameQuestions = [];
+        let currentIndex = 0;
+        let score = 0;
+        let correctCount = 0;
+
+        // Thiết lập số câu hỏi hiển thị
+        document.addEventListener("DOMContentLoaded", () => {
+            const homeQElement = document.getElementById('total-q-home');
+            if (homeQElement) {
+                homeQElement.innerText = originalQuestions.length;
+            }
+        });
+
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        function playSound(type) {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            const now = audioCtx.currentTime;
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+
+            if (type === 'correct') {
+                osc.type = 'triangle';
+                osc.frequency.setValueAtTime(600, now);
+                osc.frequency.linearRampToValueAtTime(1000, now + 0.1);
+                gain.gain.setValueAtTime(0.1, now);
+                gain.gain.linearRampToValueAtTime(0, now + 0.3);
+                osc.start(now);
+                osc.stop(now + 0.3);
+            } else if (type === 'wrong') {
+                osc.type = 'sawtooth';
+                osc.frequency.setValueAtTime(150, now);
+                osc.frequency.linearRampToValueAtTime(100, now + 0.2);
+                gain.gain.setValueAtTime(0.1, now);
+                gain.gain.linearRampToValueAtTime(0, now + 0.3);
+                osc.start(now);
+                osc.stop(now + 0.3);
+            } else if (type === 'win') {
+                const notes = [523, 659, 784, 1046];
+                notes.forEach((f, i) => {
+                    const o = audioCtx.createOscillator();
+                    const g = audioCtx.createGain();
+                    o.connect(g);
+                    g.connect(audioCtx.destination);
+                    o.type = 'square';
+                    o.frequency.value = f;
+                    g.gain.setValueAtTime(0.1, now + i*0.1);
+                    g.gain.linearRampToValueAtTime(0, now + i*0.1 + 0.3);
+                    o.start(now + i*0.1);
+                    o.stop(now + i*0.1 + 0.3);
+                });
+            }
+        }
+
+        // --- HANDLERS ---
+        function checkLogin() {
+            try {
+                let name = document.getElementById('input-name').value.trim();
+                let cls = document.getElementById('input-class').value.trim();
+                let stt = document.getElementById('input-stt').value.trim();
+                
+                if (!name) name = "Người chơi";
+                if (!stt) stt = "00";
+                if (!cls) cls = "10";
+                
+                currentPlayer = { name, class: cls, stt };
+                startGame();
+            } catch (err) {
+                console.error(err);
+                alert("Đã có lỗi xảy ra. Vui lòng thử lại.");
+            }
+        }
+
+        function openPasswordModal() {
+            document.getElementById('password-modal').classList.remove('hidden');
+            document.getElementById('pwd-error').classList.add('hidden');
+            document.getElementById('teacher-pwd').value = "";
+            document.getElementById('teacher-pwd').focus();
+        }
+
+        function closePasswordModal() {
+            document.getElementById('password-modal').classList.add('hidden');
+        }
+
+        function verifyTeacherPassword() {
+            const pwd = document.getElementById('teacher-pwd').value;
+            if (pwd === "123456") {
+                closePasswordModal();
+                openTeacherDashboard();
+            } else {
+                document.getElementById('pwd-error').classList.remove('hidden');
+            }
+        }
+
+        function openTeacherDashboard() {
+            document.getElementById('login-screen').classList.add('hidden');
+            document.getElementById('teacher-screen').classList.remove('hidden');
+            if (window.listenToScores) window.listenToScores(renderScoreTable);
+        }
+
+        function logoutTeacher() {
+            document.getElementById('teacher-screen').classList.add('hidden');
+            document.getElementById('login-screen').classList.remove('hidden');
+        }
+
+        function renderScoreTable(scores) {
+            const list = document.getElementById('score-list');
+            list.innerHTML = "";
+            if (scores.length === 0) {
+                list.innerHTML = '<div class="text-center text-slate-500 py-10">Chưa có dữ liệu.</div>';
+                return;
+            }
+            scores.forEach((s) => {
+                const date = s.timestamp && typeof s.timestamp.toDate === 'function' ? s.timestamp.toDate().toLocaleString('vi-VN') : 
+                             s.timestamp ? new Date(s.timestamp).toLocaleString('vi-VN') : 'Vừa xong';
+                const row = document.createElement('div');
+                row.className = "grid grid-cols-12 gap-2 bg-slate-800 p-3 items-center hover:bg-slate-750 border-b border-slate-700/50 text-[10px] md:text-sm";
+                row.innerHTML = `
+                    <div class="col-span-1 text-center font-bold text-yellow-300">${s.stt || '-'}</div>
+                    <div class="col-span-4 font-semibold text-white truncate">${s.name}</div>
+                    <div class="col-span-2 text-center text-cyan-300">${s.class}</div>
+                    <div class="col-span-2 text-center font-black text-yellow-400 text-lg">${s.score}</div>
+                    <div class="col-span-3 text-right text-slate-400 truncate">${date}</div>
+                `;
+                list.appendChild(row);
+            });
+        }
+
+        function exportToCSV() {
+            if (!teacherScores || teacherScores.length === 0) {
+                // If offline, try fetching local
+                const localData = JSON.parse(localStorage.getItem('chem_scores_10b1') || '[]');
+                if(localData.length > 0) teacherScores = localData;
+                else {
+                    alert("Không có dữ liệu!");
+                    return;
+                }
+            }
+            let csv = "data:text/csv;charset=utf-8,STT,Ho Ten,Lop,Diem,Thoi Gian\n";
+            teacherScores.forEach((s) => {
+                const d = s.timestamp ? new Date(s.timestamp).toLocaleString('vi-VN').replace(/,/g,'') : 'Vua xong';
+                csv += `${s.stt || ''},${s.name.replace(/,/g,'')},${s.class},${s.score},${d}\n`;
+            });
+            const link = document.createElement("a");
+            link.href = encodeURI(csv);
+            link.download = "Bang_Diem_Hoa_Hoc_10_TrắcNghiệm.csv";
+            link.click();
+        }
+
+        function startGame() {
+            try {
+                // Reset score
+                gameQuestions = [...originalQuestions].sort(() => 0.5 - Math.random());
+                currentIndex = 0;
+                score = 0;
+                correctCount = 0;
+
+                document.getElementById('login-screen').classList.add('hidden');
+                document.getElementById('end-screen').classList.add('hidden');
+                document.getElementById('game-screen').classList.remove('hidden');
+                document.getElementById('game-screen').classList.add('flex');
+                
+                // Cập nhật tổng số câu
+                const totalQElement = document.getElementById('total-q');
+                if (totalQElement) {
+                    totalQElement.innerText = gameQuestions.length;
+                }
+                
+                loadQuestion();
+            } catch (err) {
+                console.error(err);
+                alert("Lỗi khởi động game. Vui lòng tải lại trang.");
+            }
+        }
+
+        function loadQuestion() {
+            try {
+                if (currentIndex >= gameQuestions.length) {
+                    endGame();
+                    return;
+                }
+
+                const qData = gameQuestions[currentIndex];
+                document.getElementById('current-q').innerText = currentIndex + 1;
+                
+                const questionTextElement = document.getElementById('question-text');
+                if (questionTextElement) {
+                    questionTextElement.innerHTML = formatChem(qData.q);
+                    
+                    // Tự động điều chỉnh cỡ chữ lớn nhất có thể để lấp đầy không gian
+                    const qLen = qData.q.length;
+                    let textSizeClasses = "text-3xl md:text-5xl lg:text-6xl leading-tight"; // Câu cực ngắn
+                    
+                    if (qLen > 250) {
+                        textSizeClasses = "text-lg md:text-2xl lg:text-3xl leading-relaxed"; 
+                    } else if (qLen > 150) {
+                        textSizeClasses = "text-xl md:text-3xl lg:text-4xl leading-snug"; 
+                    } else if (qLen > 60) {
+                        textSizeClasses = "text-2xl md:text-4xl lg:text-5xl leading-snug"; 
+                    }
+                    
+                    questionTextElement.className = `${textSizeClasses} font-black text-center text-yellow-400 transition-all duration-300 w-full drop-shadow-lg`;
+                }
+
+                const infoElement = document.getElementById('player-info');
+                if(infoElement) infoElement.innerText = `${currentPlayer.name} (${currentPlayer.class})`;
+                
+                const pct = (currentIndex / gameQuestions.length) * 100;
+                document.getElementById('progress-bar').style.width = `${pct}%`;
+
+                const container = document.getElementById('options-container');
+                container.innerHTML = '';
+                
+                let currentOptions = qData.options.map((opt, originalIndex) => {
+                    return { 
+                        text: opt, 
+                        isCorrect: originalIndex === qData.correct 
+                    };
+                });
+                currentOptions.sort(() => 0.5 - Math.random());
+                
+                currentOptions.forEach((optObj, idx) => {
+                    const btn = document.createElement('button');
+                    
+                    // Phóng to tối đa cỡ chữ đáp án và dãn nút lấp đầy ô
+                    let optTextSize = "text-xl md:text-3xl lg:text-4xl";
+                    if(optObj.text.length > 70) optTextSize = "text-base md:text-xl lg:text-2xl leading-snug";
+                    else if(optObj.text.length > 35) optTextSize = "text-lg md:text-2xl lg:text-3xl leading-snug";
+                    
+                    btn.className = `option-btn w-full h-full p-3 md:p-6 text-left rounded-2xl border-2 border-slate-600 bg-slate-800/50 hover:bg-slate-700 text-white font-bold ${optTextSize} flex items-center animate-fade-in overflow-y-auto custom-scroll`;
+                    btn.style.animationDelay = `${idx * 0.05}s`;
+                    
+                    // Lưu đánh dấu đáp án đúng để dùng khi chọn sai
+                    btn.dataset.isCorrect = optObj.isCorrect;
+
+                    btn.innerHTML = `
+                        <span class="w-10 h-10 md:w-14 md:h-14 lg:w-16 lg:h-16 rounded-full bg-slate-600 flex items-center justify-center font-black mr-3 md:mr-5 shrink-0 text-white border-2 border-slate-500 drop-shadow-md text-lg md:text-2xl lg:text-3xl">${String.fromCharCode(65+idx)}</span>
+                        <span class="flex-grow drop-shadow-sm">${formatChem(optObj.text)}</span>
+                    `;
+                    
+                    btn.onclick = () => handleAnswer(btn, optObj.isCorrect);
+                    container.appendChild(btn);
+                });
+            } catch (err) {
+                console.error("Error loading question:", err);
+            }
+        }
+
+        function handleAnswer(btn, isCorrect) {
+            const allBtns = document.querySelectorAll('.option-btn');
+            allBtns.forEach(b => b.disabled = true);
+
+            if (isCorrect) {
+                btn.classList.add('correct');
+                playSound('correct');
+                score += 10;
+                correctCount++;
+                document.getElementById('score').innerText = score;
+                // Nếu đúng: Chuyển câu sau 3s để học sinh xem lại đáp án
+                setTimeout(() => {
+                    currentIndex++;
+                    loadQuestion();
+                }, 3000);
+            } else {
+                btn.classList.add('wrong');
+                
+                // Hiện đáp án đúng
+                const correctBtn = Array.from(allBtns).find(b => b.dataset.isCorrect === "true");
+                if (correctBtn) {
+                    correctBtn.classList.add('correct');
+                    correctBtn.classList.add('animate-pulse'); // Thêm hiệu ứng nhấp nháy
+                }
+                
+                playSound('wrong');
+                
+                // Nếu sai: Chờ 3s để học sinh xem đáp án
+                setTimeout(() => {
+                    currentIndex++;
+                    loadQuestion();
+                }, 3000); 
+            }
+        }
+
+        function endGame() {
+            document.getElementById('game-screen').classList.add('hidden');
+            document.getElementById('game-screen').classList.remove('flex');
+            document.getElementById('end-screen').classList.remove('hidden');
+            document.getElementById('end-screen').classList.add('flex');
+
+            document.getElementById('final-name').innerText = currentPlayer.name;
+            document.getElementById('final-class').innerText = currentPlayer.class;
+            document.getElementById('final-stt').innerText = currentPlayer.stt;
+            document.getElementById('final-score').innerText = score;
+
+            playSound('win');
+            
+            const statusEl = document.getElementById('save-status');
+            if(window.saveScore) {
+                window.saveScore(currentPlayer.stt, currentPlayer.name, currentPlayer.class, score, correctCount).then(res => {
+                    if (res.success) {
+                         const modeText = res.mode === 'online' ? '(Online)' : '(Offline)';
+                         statusEl.innerHTML = `<i class="fas fa-check-circle mr-2 text-emerald-400"></i><span class="text-emerald-400">Đã lưu kết quả! ${modeText}</span>`;
+                    } else {
+                         statusEl.innerHTML = `<i class="fas fa-exclamation-triangle mr-2 text-red-400"></i><span class="text-red-400">Lỗi lưu.</span>`;
+                    }
+                });
+            } else {
+                statusEl.innerText = "Chế độ Offline";
+            }
+
+            const end = Date.now() + 3000;
+            (function frame() {
+                confetti({ particleCount: 5, angle: 60, spread: 55, origin: { x: 0 }, colors: ['#4ade80', '#facc15'] });
+                confetti({ particleCount: 5, angle: 120, spread: 55, origin: { x: 1 }, colors: ['#4ade80', '#facc15'] });
+                if (Date.now() < end) requestAnimationFrame(frame);
+            }());
+        }
+    </script>
+</body>
+</html>
